@@ -1,0 +1,206 @@
+name: Turbo Render — Avengers Doomsday Video 1 (4-Part Zip + Preview 50 OR Full 20x10)
+
+on:
+  workflow_dispatch:
+    inputs:
+      render_mode:
+        description: 'Choose preview_50 first (5 sheets x 10 frames) or full_video (all 5,190 frames)'
+        required: true
+        type: choice
+        default: 'preview_50'
+        options:
+          - preview_50
+          - full_video
+      preview_frames:
+        description: 'Total frames to sample in preview_50 mode (default 50)'
+        required: false
+        default: '50'
+      frames_per_sheet:
+        description: 'Frames combined into each preview contact sheet image (default 10 = 5x2 grid)'
+        required: false
+        default: '10'
+      pack_url:
+        description: 'Optional direct URL to single doomsday_video1_production_pack.zip (leave blank when using 4 split parts in repo)'
+        required: false
+        default: ''
+      gdrive_file_id:
+        description: 'Optional Google Drive File ID of single zip (leave blank when using 4 split parts in repo)'
+        required: false
+        default: ''
+      tabs_per_runner:
+        description: 'Parallel Chromium WebGL2 tabs per runner (default 10)'
+        required: false
+        default: '10'
+
+jobs:
+  # ============================================================================
+  # MODE 1: FAST 50-FRAME QA PREVIEW (5 CONTACT SHEETS x 10 FRAMES PER IMAGE!)
+  # ============================================================================
+  preview-50-frames:
+    name: Preview 50 Frames (5 Contact Sheets x 10 Frames)
+    if: ${{ github.event.inputs.render_mode == 'preview_50' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Reassemble 4-Part Zip & Unpack
+        run: |
+          if [ -n "${{ github.event.inputs.gdrive_file_id }}" ]; then
+            pip install -q gdown
+            gdown --id "${{ github.event.inputs.gdrive_file_id }}" -O doomsday_video1_production_pack.zip
+          elif [ -n "${{ github.event.inputs.pack_url }}" ]; then
+            curl -L "${{ github.event.inputs.pack_url }}" -o doomsday_video1_production_pack.zip
+          elif ls doomsday_video1_production_pack.zip.part* >/dev/null 2>&1; then
+            echo "Found split parts — joining into doomsday_video1_production_pack.zip..."
+            cat doomsday_video1_production_pack.zip.part* > doomsday_video1_production_pack.zip
+          fi
+          test -f doomsday_video1_production_pack.zip || { echo "ERROR: Could not find zip parts or full zip!"; exit 1; }
+          ls -lh doomsday_video1_production_pack.zip
+          unzip -o -q doomsday_video1_production_pack.zip -d work_pack
+          ls -la work_pack work_pack/locked_doomsday_v1/chars
+
+      - name: Install Playwright Chromium & Pillow
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-dejavu-core
+          pip install -q pillow
+          cd work_pack
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright@1.49.0
+          npx playwright install chromium
+
+      - name: Render 50 Sampled Frames & Stitch 10 Per Image
+        working-directory: work_pack
+        env:
+          SAMPLE_COUNT: ${{ github.event.inputs.preview_frames || '50' }}
+          FRAMES_PER_SHEET: ${{ github.event.inputs.frames_per_sheet || '10' }}
+          TABS: ${{ github.event.inputs.tabs_per_runner || '10' }}
+        run: |
+          node render_preview_sheets.mjs
+          python3 stitch_preview_sheets.py
+          ls -lh preview_sheets/
+
+      - name: Upload 5 Preview Contact Sheets Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: doomsday-video1-preview-50frames
+          path: work_pack/preview_sheets/preview_sheet_*.png
+          retention-days: 14
+
+  # ============================================================================
+  # MODE 2: FULL 5,190-FRAME 20x10 PARALLEL RENDER + VOICEOVER + CAPTIONS
+  # ============================================================================
+  render-chunks:
+    name: Render Chunk ${{ matrix.chunk }}/20
+    if: ${{ github.event.inputs.render_mode == 'full_video' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Reassemble 4-Part Zip & Unpack
+        run: |
+          if [ -n "${{ github.event.inputs.gdrive_file_id }}" ]; then
+            pip install -q gdown
+            gdown --id "${{ github.event.inputs.gdrive_file_id }}" -O doomsday_video1_production_pack.zip
+          elif [ -n "${{ github.event.inputs.pack_url }}" ]; then
+            curl -L "${{ github.event.inputs.pack_url }}" -o doomsday_video1_production_pack.zip
+          elif ls doomsday_video1_production_pack.zip.part* >/dev/null 2>&1; then
+            echo "Found split parts — joining into doomsday_video1_production_pack.zip..."
+            cat doomsday_video1_production_pack.zip.part* > doomsday_video1_production_pack.zip
+          fi
+          test -f doomsday_video1_production_pack.zip || { echo "ERROR: Could not find zip parts or full zip!"; exit 1; }
+          unzip -o -q doomsday_video1_production_pack.zip -d work_pack
+
+      - name: Install Playwright Chromium & FFmpeg
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          cd work_pack
+          npm init -y >/dev/null 2>&1
+          npm install --no-save playwright@1.49.0
+          npx playwright install chromium
+
+      - name: Render Chunk ${{ matrix.chunk }} (10 Parallel WebGL2 Tabs)
+        working-directory: work_pack
+        env:
+          CHUNK_IDX: ${{ matrix.chunk }}
+          TOTAL_CHUNKS: 20
+          TABS: ${{ github.event.inputs.tabs_per_runner || '10' }}
+        run: |
+          node render_worker.mjs
+
+      - name: Upload Rendered Chunk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: work_pack/chunk_*.mp4
+          retention-days: 3
+
+  assemble-final:
+    name: Assemble Voiceover, Captions & Final 1080x1920 MP4
+    if: ${{ github.event.inputs.render_mode == 'full_video' }}
+    needs: render-chunks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Reassemble 4-Part Zip & Unpack
+        run: |
+          if [ -n "${{ github.event.inputs.gdrive_file_id }}" ]; then
+            pip install -q gdown
+            gdown --id "${{ github.event.inputs.gdrive_file_id }}" -O doomsday_video1_production_pack.zip
+          elif [ -n "${{ github.event.inputs.pack_url }}" ]; then
+            curl -L "${{ github.event.inputs.pack_url }}" -o doomsday_video1_production_pack.zip
+          elif ls doomsday_video1_production_pack.zip.part* >/dev/null 2>&1; then
+            cat doomsday_video1_production_pack.zip.part* > doomsday_video1_production_pack.zip
+          fi
+          unzip -o -q doomsday_video1_production_pack.zip -d work_pack
+
+      - name: Download All 20 Rendered Chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: work_pack/chunks
+
+      - name: Install FFmpeg, Fonts & edge-tts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install -q edge-tts
+
+      - name: Generate Narration, Word-Synced Captions & Assemble Final MP4
+        working-directory: work_pack
+        run: |
+          python3 assemble_video.py
+          ls -lh doomsday_video1_final.mp4
+
+      - name: Upload Final Upload-Ready YouTube Short MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: doomsday-video1-final-mp4
+          path: work_pack/doomsday_video1_final.mp4
+          retention-days: 14
