@@ -1,0 +1,133 @@
+name: Build Photorealistic Human 3D GLB (CPU, No Blender)
+
+on:
+  workflow_dispatch:
+    inputs:
+      character_folder:
+        description: "Folder under inputs_mv/ containing front.png, right.png, back.png"
+        required: true
+        default: "hero_human"
+      max_faces:
+        description: "Target triangle count (24000 recommended for GTA/mobile PBR)"
+        required: true
+        default: "24000"
+      tex_size:
+        description: "Native 360-degree PBR texture size (1024 recommended on CPU)"
+        required: true
+        default: "1024"
+
+permissions:
+  contents: read
+
+jobs:
+  build-human-glb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-extract photoreal_human_3d_pack.zip if present
+        run: |
+          if [ -f "photoreal_human_3d_pack.zip" ] && [ ! -f "cpu_hunyuan_paint.py" ]; then
+            unzip -qo photoreal_human_3d_pack.zip -x ".github/*"
+          fi
+
+      - name: Patch cpu_hunyuan_paint.py for PyTorch CPU float32 + bfloat16 autocast
+        run: |
+          python3 - << 'PY'
+          with open("cpu_hunyuan_paint.py", "r", encoding="utf-8") as f:
+              code = f.read()
+          old = '''        pipe_shape = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+            "tencent/Hunyuan3D-2mv",
+            subfolder="hunyuan3d-dit-v2-mv-turbo",
+            use_safetensors=True,
+            device="cpu",
+        )'''
+          new = '''        pipe_shape = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+            "tencent/Hunyuan3D-2mv",
+            subfolder="hunyuan3d-dit-v2-mv-turbo",
+            use_safetensors=True,
+            device="cpu",
+            dtype=torch.float32,
+        )
+        pipe_shape.dtype = torch.float32
+        for _attr in ("model", "vae", "conditioner"):
+            _m = getattr(pipe_shape, _attr, None)
+            if _m is not None and hasattr(_m, "to"):
+                _m.to(device="cpu", dtype=torch.float32)'''
+          if old in code:
+              code = code.replace(old, new)
+              with open("cpu_hunyuan_paint.py", "w", encoding="utf-8") as f:
+                  f.write(code)
+              print("Patched cpu_hunyuan_paint.py to float32 master weights for CPU bfloat16 autocast.")
+          else:
+              print("cpu_hunyuan_paint.py already patched or custom.")
+          PY
+
+      - name: Verify 3-view character reference images and script exist
+        env:
+          CHAR_DIR: ${{ github.event.inputs.character_folder }}
+        run: |
+          test -f "cpu_hunyuan_paint.py"
+          ls -lh "inputs_mv/${CHAR_DIR}"
+          test -f "inputs_mv/${CHAR_DIR}/front.png"
+          test -f "inputs_mv/${CHAR_DIR}/right.png"
+          test -f "inputs_mv/${CHAR_DIR}/back.png"
+
+      - name: Allocate 8GB swap buffer (prevents OOM in float32 multiview paint)
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch and Hunyuan3D-2 dependencies (Zero Blender, Zero GPU)
+        run: |
+          git clone --depth 1 https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git /tmp/Hunyuan3D-2
+          pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir pybind11 ninja xatlas rembg onnxruntime kornia \
+            "transformers==4.46.3" "diffusers==0.31.0" "huggingface-hub==0.36.2" \
+            accelerate einops omegaconf safetensors trimesh pygltflib pillow numpy scipy \
+            scikit-image tqdm timm pymeshlab pyyaml opencv-python-headless imageio
+          pip install --no-cache-dir --no-deps -e /tmp/Hunyuan3D-2
+
+      - name: Generate 24k-tri 3D Human + Native 360-degree PBR Skin/Face/Hair Textures
+        env:
+          CHAR_DIR: ${{ github.event.inputs.character_folder }}
+          MAX_FACES: ${{ github.event.inputs.max_faces }}
+          TEX_SIZE: ${{ github.event.inputs.tex_size }}
+        run: |
+          mkdir -p out
+          python3 cpu_hunyuan_paint.py \
+            --views-dir "inputs_mv/${CHAR_DIR}" \
+            --out-glb "out/${CHAR_DIR}.glb" \
+            --max-faces "${MAX_FACES}" \
+            --tex-size "${TEX_SIZE}"
+
+      - name: Verify finished GLB mesh and embedded 1024px PBR texture
+        env:
+          CHAR_DIR: ${{ github.event.inputs.character_folder }}
+        run: |
+          python3 - << 'PY'
+          import os, pygltflib
+          p = f"out/{os.environ['CHAR_DIR']}.glb"
+          size_kb = os.path.getsize(p) / 1024.0
+          g = pygltflib.GLTF2().load(p)
+          print(f"GLB: {p} | Size: {size_kb:.1f} KB | Meshes: {len(g.meshes)} | Images: {len(g.images)} | Materials: {len(g.materials)}")
+          assert size_kb > 400, f"GLB unexpectedly small ({size_kb:.1f} KB)"
+          assert len(g.images) >= 1, "No embedded PBR texture found!"
+          PY
+
+      - name: Upload photorealistic GLB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.character_folder }}-photoreal-glb
+          path: out/${{ github.event.inputs.character_folder }}.glb
+          retention-days: 30
