@@ -1,0 +1,40 @@
+name: Render 45s 60fps Physics Masterpiece
+
+on:
+  workflow_dispatch:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (NumPy, Pillow, FFmpeg)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          python -m pip install --upgrade pip
+          pip install numpy pillow
+
+      - name: Render 45s 60fps Masterpiece MP4
+        run: |
+          python render_masterpiece.py \
+            --out masterpiece_45s_60fps.mp4 \
+            --qa-sheet qa_masterpiece_8panel.png
+
+      - name: Upload Finished MP4 & QA Preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: masterpiece-45s-60fps-video
+          path: |
+            masterpiece_45s_60fps.mp4
+            qa_masterpiece_8panel.png
+          retention-days: 14
