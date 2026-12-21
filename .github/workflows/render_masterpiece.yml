@@ -1,12 +1,17 @@
-name: Render 45s 60fps Physics Masterpiece
+name: Render 45s 60fps Noir Masterpiece (20x Parallel + Compressed)
 
 on:
   workflow_dispatch:
 
 jobs:
-  render:
+  render_chunks:
+    name: Render Chunk ${{ matrix.chunk }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
 
     steps:
       - name: Checkout repository
@@ -17,24 +22,83 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies (NumPy, Pillow, FFmpeg)
+      - name: Install dependencies (GCC, FFmpeg, NumPy, Pillow)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
-          python -m pip install --upgrade pip
-          pip install numpy pillow
+          sudo apt-get install -y -qq gcc ffmpeg fonts-dejavu-core
+          pip install --quiet numpy pillow
 
-      - name: Render 45s 60fps Masterpiece MP4
+      - name: Render 1/20th Chunk (135 frames @ 60fps)
         run: |
-          python render_masterpiece.py \
-            --out masterpiece_45s_60fps.mp4 \
-            --qa-sheet qa_masterpiece_8panel.png
+          CHUNK_PAD=$(printf "%02d" ${{ matrix.chunk }})
+          mkdir -p chunk_out
+          if [ "${{ matrix.chunk }}" -eq 0 ]; then
+            python render_masterpiece.py \
+              --chunk 0 --total-chunks 20 \
+              --out "chunk_out/chunk_${CHUNK_PAD}.mp4" \
+              --audio-out "chunk_out/noir_audio.wav" \
+              --qa-sheet "chunk_out/qa_noir_8panel.png"
+          else
+            python render_masterpiece.py \
+              --chunk ${{ matrix.chunk }} --total-chunks 20 \
+              --out "chunk_out/chunk_${CHUNK_PAD}.mp4"
+          fi
 
-      - name: Upload Finished MP4 & QA Preview
+      - name: Upload Chunk Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: masterpiece-45s-60fps-video
+          name: noir-chunk-${{ matrix.chunk }}
+          path: chunk_out/
+          retention-days: 1
+
+  assemble_and_compress:
+    name: Assemble & Compress Final MP4
+    needs: render_chunks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Download All 20 Chunks + Audio
+        uses: actions/download-artifact@v4
+        with:
+          pattern: noir-chunk-*
+          path: all_chunks
+          merge-multiple: true
+
+      - name: Concatenate 20 Chunks & Compress Final 1080x1920 60fps MP4
+        run: |
+          ls -1 all_chunks/chunk_*.mp4 | sort | sed "s|^|file '|;s|$|'|" > concat.txt
+          cat concat.txt
+
+          # Measure combined mezzanine size
+          RAW_SIZE=$(du -ch all_chunks/chunk_*.mp4 | tail -n 1 | cut -f1)
+          echo "Combined raw chunks size: ${RAW_SIZE}"
+
+          # Seamless concat + high-efficiency H.264 compression (~12-20 MB final!)
+          ffmpeg -y \
+            -f concat -safe 0 -i concat.txt \
+            -i all_chunks/noir_audio.wav \
+            -c:v libx264 -preset slow -crf 25 \
+            -maxrate 4.5M -bufsize 9M \
+            -profile:v high -level 4.2 \
+            -pix_fmt yuv420p \
+            -c:a aac -b:a 128k -ar 48000 \
+            -movflags +faststart \
+            -shortest \
+            noir_masterpiece_45s_60fps.mp4
+
+          ls -lh noir_masterpiece_45s_60fps.mp4
+
+      - name: Upload Final Compressed MP4 & QA Preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: noir-masterpiece-45s-60fps-compressed
           path: |
-            masterpiece_45s_60fps.mp4
-            qa_masterpiece_8panel.png
+            noir_masterpiece_45s_60fps.mp4
+            all_chunks/qa_noir_8panel.png
           retention-days: 14
