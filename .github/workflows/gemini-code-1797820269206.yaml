@@ -1,0 +1,245 @@
+name: Assemble Doomsday Video 1 (Resume from Existing 20 Chunks — No Re-Render)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Optional: Workflow Run ID that rendered the 20 chunks (leave blank to auto-detect latest run with chunk-0..chunk-19)'
+        required: false
+        default: ''
+      tts_engine:
+        description: 'Voice engine: piper_local (recommended, never IP-blocked) or edge_tts_with_fallback'
+        required: true
+        type: choice
+        default: 'piper_local'
+        options:
+          - piper_local
+          - edge_tts_with_fallback
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assemble-from-chunks:
+    name: Download Existing 20 Chunks & Assemble Final MP4
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Unpack Storyboard from Part 7 Zip
+        run: |
+          mkdir -p work_pack/chunks
+          PART7=$(find . -type f -name "doomsday_pack_part7*.zip" | head -n 1)
+          if [ -n "$PART7" ]; then
+            unzip -o -q "$PART7" doomsday_video1_storyboard.json -d work_pack
+          elif [ -f "doomsday_video1_production_pack.zip" ]; then
+            unzip -o -q doomsday_video1_production_pack.zip doomsday_video1_storyboard.json -d work_pack
+          else
+            echo "ERROR: Could not find doomsday_video1_storyboard.json in repo zips!"
+            exit 1
+          fi
+          ls -la work_pack/doomsday_video1_storyboard.json
+
+      - name: Download Existing 20 Rendered Chunks (Zero Re-Render!)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+        run: |
+          RUN_ID="$INPUT_RUN_ID"
+          if [ -z "$RUN_ID" ]; then
+            echo "Auto-detecting latest workflow run with chunk-0 artifact..."
+            RUN_ID=$(gh api "repos/${{ github.repository }}/actions/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.name == "chunk-0" and .expired == false) | .workflow_run.id' | head -n 1)
+          fi
+          if [ -z "$RUN_ID" ]; then
+            echo "ERROR: Could not find any non-expired chunk-0 artifact. Paste the Run ID manually."
+            exit 1
+          fi
+          echo "Downloading all chunk-* artifacts from Run ID: $RUN_ID"
+          gh run download "$RUN_ID" --repo "${{ github.repository }}" -p "chunk-*" -D work_pack/chunks
+          find work_pack/chunks -name "chunk_*.mp4" | sort
+          COUNT=$(find work_pack/chunks -name "chunk_*.mp4" | wc -l)
+          echo "Downloaded $COUNT chunk MP4 files!"
+          test "$COUNT" -gt 0 || { echo "ERROR: 0 chunk files downloaded!"; exit 1; }
+
+      - name: Install FFmpeg, Fonts & Offline Neural TTS (Piper + Fallbacks)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install -q piper-tts edge-tts gTTS
+          mkdir -p work_pack/piper_voice
+          curl -sL "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high.onnx" \
+            -o work_pack/piper_voice/en_US-ryan-high.onnx
+          curl -sL "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/high/en_US-ryan-high.onnx.json" \
+            -o work_pack/piper_voice/en_US-ryan-high.onnx.json
+          ls -lh work_pack/piper_voice/
+
+      - name: Generate Voiceover, Word-Synced Captions & Assemble Final 1080x1920 MP4
+        working-directory: work_pack
+        env:
+          TTS_ENGINE: ${{ github.event.inputs.tts_engine }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, glob, asyncio, subprocess, wave
+
+          STORYBOARD = json.load(open("doomsday_video1_storyboard.json", "r", encoding="utf-8"))
+          TTS_ENGINE = os.environ.get("TTS_ENGINE", "piper_local")
+          PIPER_MODEL = os.path.abspath("piper_voice/en_US-ryan-high.onnx")
+
+          def fmt_ass_time(sec):
+              sec = max(0.0, sec)
+              h = int(sec // 3600)
+              m = int((sec % 3600) // 60)
+              s = sec % 60
+              return f"{h}:{m:02d}:{s:05.2f}"
+
+          def audio_duration(path):
+              out = subprocess.check_output([
+                  "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1", path
+              ]).decode().strip()
+              return float(out)
+
+          async def try_edge_tts(text, out_mp3):
+              import edge_tts
+              for voice in ("en-US-AndrewMultilingualNeural", "en-US-ChristopherNeural", "en-US-GuyNeural"):
+                  try:
+                      comm = edge_tts.Communicate(text, voice=voice, rate="-4%", pitch="-6Hz")
+                      words = []
+                      with open(out_mp3, "wb") as f:
+                          async for chunk in comm.stream():
+                              if chunk["type"] == "audio":
+                                  f.write(chunk["data"])
+                              elif chunk["type"] == "WordBoundary":
+                                  words.append((chunk["offset"] / 1e7, chunk["duration"] / 1e7, chunk["text"]))
+                      if os.path.getsize(out_mp3) > 1000:
+                          return words
+                  except Exception as e:
+                      print(f"edge-tts ({voice}) failed: {e}")
+              return None
+
+          def run_piper_tts(text, out_wav):
+              from piper import PiperVoice
+              voice = PiperVoice.load(PIPER_MODEL)
+              with wave.open(out_wav, "wb") as wf:
+                  voice.synthesize_wav(text, wf)
+              assert os.path.getsize(out_wav) > 1000
+
+          def run_gtts(text, out_mp3):
+              from gtts import gTTS
+              gTTS(text=text, lang="en", tld="com").save(out_mp3)
+
+          async def build_all():
+              os.makedirs("vo_shots", exist_ok=True)
+              ass_lines = [
+                  "[Script Info]",
+                  "ScriptType: v4.00+",
+                  "PlayResX: 1080",
+                  "PlayResY: 1920",
+                  "WrapStyle: 2",
+                  "",
+                  "[V4+ Styles]",
+                  "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+                  "Style: Default,DejaVu Sans,68,&H00FFFFFF,&H0000F2FF,&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,6,3,2,60,60,235,1",
+                  "",
+                  "[Events]",
+                  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+              ]
+
+              filter_inputs = []
+              filter_delays = []
+              mix_labels = []
+
+              for idx, shot in enumerate(STORYBOARD["shots"]):
+                  t0 = float(shot["t_start"])
+                  t1 = float(shot["t_end"])
+                  text = shot["narration"].strip()
+                  audio_path = f"vo_shots/shot_{shot['id']:02d}.wav"
+                  words = None
+
+                  if TTS_ENGINE == "edge_tts_with_fallback":
+                      mp3_tmp = f"vo_shots/shot_{shot['id']:02d}.mp3"
+                      words = await try_edge_tts(text, mp3_tmp)
+                      if words is not None:
+                          audio_path = mp3_tmp
+
+                  if words is None:
+                      try:
+                          run_piper_tts(text, audio_path)
+                          print(f"[Shot {shot['id']:02d}] Generated with local Piper neural voice (en_US-ryan-high)")
+                      except Exception as e:
+                          print(f"[Shot {shot['id']:02d}] Piper failed ({e}), falling back to gTTS...")
+                          audio_path = f"vo_shots/shot_{shot['id']:02d}.mp3"
+                          run_gtts(text, audio_path)
+
+                      dur = min(t1 - t0 - 0.15, audio_duration(audio_path))
+                      toks = text.split()
+                      total_chars = sum(max(1, len(w)) for w in toks)
+                      cur = 0.0
+                      words = []
+                      for w in toks:
+                          wd = dur * (max(1, len(w)) / total_chars)
+                          words.append((cur, wd, w))
+                          cur += wd
+
+                  for i in range(0, len(words), 3):
+                      grp = words[i:i+3]
+                      gs = t0 + grp[0][0]
+                      ge = min(t1, t0 + grp[-1][0] + grp[-1][1] + 0.12)
+                      phrase = " ".join(w[2].upper() for w in grp)
+                      ass_lines.append(f"Dialogue: 0,{fmt_ass_time(gs)},{fmt_ass_time(ge)},Default,,0,0,0,,{phrase}")
+
+                  filter_inputs.extend(["-i", audio_path])
+                  delay_ms = int(t0 * 1000)
+                  lbl = f"a{idx}"
+                  filter_delays.append(f"[{idx}:a]adelay={delay_ms}|{delay_ms},aresample=48000,aformat=channel_layouts=stereo[{lbl}]")
+                  mix_labels.append(f"[{lbl}]")
+
+              with open("captions.ass", "w", encoding="utf-8") as f:
+                  f.write("\n".join(ass_lines) + "\n")
+
+              fc = ";".join(filter_delays) + f";{''.join(mix_labels)}amix=inputs={len(STORYBOARD['shots'])}:duration=longest:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+              subprocess.run(
+                  ["ffmpeg", "-y"] + filter_inputs + [
+                      "-filter_complex", fc, "-map", "[aout]",
+                      "-t", str(STORYBOARD["total_duration_sec"]),
+                      "-c:a", "aac", "-b:a", "192k", "voiceover_master.m4a"
+                  ],
+                  check=True
+              )
+
+              chunks = sorted(glob.glob("chunks/**/chunk_*.mp4", recursive=True))
+              assert chunks, "No chunk_*.mp4 files found!"
+              print(f"Concatenating {len(chunks)} chunks: {chunks[0]} .. {chunks[-1]}")
+              with open("concat_list.txt", "w", encoding="utf-8") as f:
+                  for c in chunks:
+                      f.write(f"file '{os.path.abspath(c)}'\n")
+
+              subprocess.run([
+                  "ffmpeg", "-y",
+                  "-f", "concat", "-safe", "0", "-i", "concat_list.txt",
+                  "-i", "voiceover_master.m4a",
+                  "-vf", "scale=1080:1920:flags=lanczos,setsar=1,ass=captions.ass",
+                  "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30",
+                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                  "-shortest", "-movflags", "+faststart",
+                  "doomsday_video1_final.mp4",
+              ], check=True)
+              print("SUCCESS! Built doomsday_video1_final.mp4")
+
+          asyncio.run(build_all())
+          PYEOF
+          ls -lh doomsday_video1_final.mp4
+
+      - name: Upload Final Upload-Ready YouTube Short MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: doomsday-video1-final-mp4
+          path: work_pack/doomsday_video1_final.mp4
+          retention-days: 14
